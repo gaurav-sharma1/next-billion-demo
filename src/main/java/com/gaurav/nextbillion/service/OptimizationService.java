@@ -1,12 +1,11 @@
 package com.gaurav.nextbillion.service;
 
 import com.gaurav.nextbillion.client.NextBillionClient;
+import com.gaurav.nextbillion.dto.CustomRouteResponse;
+import com.gaurav.nextbillion.dto.JobIdToPriority;
 import com.gaurav.nextbillion.dto.OrderRequest;
 import com.gaurav.nextbillion.dto.VehicleRequest;
-import com.gaurav.nextbillion.dto.nb.NBJob;
-import com.gaurav.nextbillion.dto.nb.NBLocation;
-import com.gaurav.nextbillion.dto.nb.NBOptimizeRequest;
-import com.gaurav.nextbillion.dto.nb.NBVehicle;
+import com.gaurav.nextbillion.dto.nb.*;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
@@ -16,6 +15,9 @@ import java.util.*;
 public class OptimizationService {
 
     private final NextBillionClient client;
+    private final RouteTransformationService routeTransformationService;
+
+    private final Map<String, List<JobIdToPriority>> priorityJobsById = new HashMap<>();
 
     // default fallback
     private static final int DEFAULT_PRIORITY = 1; // medium
@@ -31,30 +33,31 @@ public class OptimizationService {
         PRIORITY_MAP = Collections.unmodifiableMap(m);
     }
 
-    public OptimizationService(NextBillionClient client) {
+    public OptimizationService(NextBillionClient client, RouteTransformationService routeTransformationService) {
         this.client = client;
+        this.routeTransformationService = routeTransformationService;
     }
 
     /**
      * Main entry: build NBOptimizeRequest and send it.
      * Returns Mono of the acknowledgement or error.
      */
-    public Mono<String> optimizeRoutes(List<OrderRequest> orders, List<VehicleRequest> vehicles) {
+    public Mono<NBOptimizationInitialResponse> optimizeRoutes(
+        List<OrderRequest> orders,
+        List<VehicleRequest> vehicles,
+        boolean sequenceStrictlyByPriority) {
         List<String> locations = new ArrayList<>();
-        List<String> vehicleLocations = new ArrayList<>();
-        Map<String, Integer> orderLocationIndex = new HashMap<>(); // orderId -> index
 
         List<NBJob> nbJobs = new ArrayList<>();
         for (int i = 0; i < orders.size(); i++) {
             OrderRequest o = orders.get(i);
             String latlng = o.getLatitude() + "," + o.getLongitude();
             locations.add(latlng);
-            orderLocationIndex.put(o.getId(), i);
 
             Integer mappedPriority = mapPriority(o.getPriority());
             int service = (o.getServiceSeconds() != null) ? o.getServiceSeconds() : 0;
 
-            NBJob job = new NBJob(o.getId(), i, service, mappedPriority, "Order " + o.getId());
+            NBJob job = new NBJob(o.getId(), i, service, mappedPriority, "Order " + o.getId(), o.getType());
             nbJobs.add(job);
         }
 
@@ -62,7 +65,7 @@ public class OptimizationService {
         for (VehicleRequest v : vehicles) {
             String latlng = v.getStartLat() + "," + v.getStartLng();
 
-            Integer startIdx = 0;
+            int startIdx = 0;
             if (!locations.contains(latlng)) {
                 locations.add(latlng);
                 startIdx = locations.indexOf(latlng);
@@ -73,22 +76,41 @@ public class OptimizationService {
 
         NBLocation nbLocation = new NBLocation(locations, 1);
 
+        List<NBRelation> relations = new ArrayList<>();
+        if (sequenceStrictlyByPriority) {
+            List<NBJob> sortedJobsByPriority = nbJobs.stream()
+                .sorted(Comparator.comparingInt(NBJob::getPriority).reversed())
+                .toList();
+            relations.add(new NBRelation("in_direct_sequence", sortedJobsByPriority));
+        }
         NBOptimizeRequest nbReq = new NBOptimizeRequest();
         nbReq.setLocations(nbLocation);
         nbReq.setJobs(nbJobs);
         nbReq.setVehicles(nbVehicles);
+        nbReq.setRelations(relations);
 
-        return client.submitOptimization(nbReq);
+        System.out.println("Priorities: " + priorityJobsById);
+        return client.submitOptimization(nbReq)
+            .doOnSuccess(response ->
+                priorityJobsById.put(
+                    response.getId(),
+                    nbReq.getJobs()
+                        .stream()
+                        .map(job -> new JobIdToPriority(job.getId(), job.getPriority()))
+                        .sorted(Comparator.comparingInt(JobIdToPriority::getPriority).reversed())
+                        .toList()));
     }
 
-    public Mono<String> getResult(String taskId) {
-        return client.retrieveResult(taskId);
+    public Mono<CustomRouteResponse> getResult(String taskId) {
+        return client.retrieveResult(taskId)
+            .map(result -> routeTransformationService.transform(
+                result,
+                priorityJobsById.get(taskId)));
 
     }
 
     /**
      * Translate user-provided priority into a numeric priority recognized by NB.
-     * Fallback: default if missing/invalid.
      */
     private Integer mapPriority(String priorityRaw) {
         if (priorityRaw == null) return DEFAULT_PRIORITY;
@@ -99,14 +121,13 @@ public class OptimizationService {
             return PRIORITY_MAP.get(trimmed);
         }
 
-        // try parse as integer
         try {
             int val = Integer.parseInt(trimmed);
-            // bound check - NB expects positive integers; clamp to [1..100]
-            if (val <= 0) return DEFAULT_PRIORITY;
-            return Math.min(Math.max(val, 1), 100);
+            if (val <= 0) {
+                return DEFAULT_PRIORITY;
+            }
+            return Math.min(val, 100);
         } catch (NumberFormatException e) {
-            // invalid value -> fallback
             return DEFAULT_PRIORITY;
         }
     }
